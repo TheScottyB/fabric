@@ -765,40 +765,95 @@ def execute_patterns(patterns_to_run: List[str], chain_mode: bool = False, initi
         for pattern in patterns_to_run:
             logger.info(f"Running pattern: {pattern}")
             try:
-                cmd = ["fabric", "--pattern", pattern]
+                # Setup command with raw flag for pattern execution
+                cmd = ["fabric", "--raw", "--pattern", pattern]
+                
+                # Create environment dictionary with model and vendor variables
+                env = os.environ.copy()
+                if current_provider and current_model:
+                    env["FABRIC_VENDOR"] = current_provider
+                    env["FABRIC_MODEL"] = current_model
+                    logger.info(f"Using model: {current_model} from provider: {current_provider}")
+                else:
+                    logger.warning(f"Missing provider or model configuration, using system defaults")
+                
+                # Enhanced logging for debugging command execution
                 logger.debug(f"Executing command: {' '.join(cmd)}")
-
-                message = current_input if chain_mode else st.session_state.input_content
-                logger.debug(f"Input for pattern {pattern}:\n{message}")
+                for key, value in env.items():
+                    if key.startswith('FABRIC_'):
+                        # Only FABRIC_VENDOR/FABRIC_MODEL are safe to print; anything
+                        # else (keys, tokens) must never reach the log
+                        shown = value if key in ("FABRIC_VENDOR", "FABRIC_MODEL") else "<redacted>"
+                        logger.debug(f"Environment variable: {key}={shown}")
+                logger.debug(f"Input for pattern {pattern} (first 100 chars):\n{current_input[:100]}...")
+                
+                # Calculate input size for debugging
+                input_size_bytes = len(current_input.encode('utf-8'))
+                logger.debug(f"Input size: {input_size_bytes} bytes")
 
                 # Ensure input_data is a string
-                input_data = str(message)
+                input_data = str(current_input)
 
-                # Run the command with text=True and string input
-                result = run(
-                    cmd,
-                    input=input_data,
-                    capture_output=True,
-                    text=True,
-                    check=True
-                )
+                # Run the command with text=True, string input, and environment variables
+                start_time = datetime.now()
+                logger.debug(f"Starting pattern execution at {start_time}")
                 
-                pattern_output = result.stdout.strip()
-                logger.debug(f"Raw output from pattern {pattern}:\n{pattern_output}")
-
-                if pattern_output:
-                    # Format output as markdown
-                    output_msg = f"""### {pattern}
+                try:
+                    result = run(
+                        cmd,
+                        input=input_data,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        env=env,
+                        timeout=60  # Add timeout to prevent hanging
+                    )
+                    execution_time = (datetime.now() - start_time).total_seconds()
+                    logger.debug(f"Pattern execution completed in {execution_time:.2f} seconds")
+                    
+                    pattern_output = result.stdout.strip()
+                    
+                    # Log execution details
+                    output_size_bytes = len(pattern_output.encode('utf-8'))
+                    logger.debug(f"Output size: {output_size_bytes} bytes")
+                    logger.debug(f"Raw output from pattern {pattern} (first 100 chars):\n{pattern_output[:100]}...")
+                    
+                    # Validate output format and content
+                    if pattern_output:
+                        # Basic validation that output is proper UTF-8
+                        try:
+                            pattern_output.encode('utf-8').decode('utf-8')
+                            valid_output = True
+                        except UnicodeError:
+                            logger.error(f"Pattern {pattern} generated invalid UTF-8 output")
+                            valid_output = False
+                            pattern_output = "Error: Output contains invalid characters"
+                        
+                        if valid_output:
+                            # Format output as markdown
+                            output_msg = f"""### {pattern}
 
 {pattern_output}"""
-                    all_outputs.append(output_msg)
-                    # Save to output logs with markdown formatting
-                    save_output_log(pattern, message, pattern_output, timestamp)
+                            all_outputs.append(output_msg)
+                            # Save to output logs with markdown formatting
+                            save_output_log(pattern, current_input, pattern_output, timestamp)
+                            # Update current_input for chained pattern execution
+                            current_input = pattern_output
+                            logger.info(f"Pattern {pattern} executed successfully")
+                        else:
+                            error_msg = f"### {pattern}\n\n❌ Invalid output format: The pattern generated output with invalid characters."
+                            logger.error(f"Pattern {pattern} generated invalid output format")
+                            all_outputs.append(error_msg)
+                    else:
+                        logger.warning(f"Pattern {pattern} generated no output")
+                        all_outputs.append(f"### {pattern}\n\nNo output generated.")
+                        
+                except TimeoutExpired as e:
+                    error_msg = f"### {pattern}\n\n❌ Execution timed out after 60 seconds"
+                    logger.error(f"Pattern {pattern} execution timed out: {str(e)}")
+                    all_outputs.append(error_msg)
                     if chain_mode:
-                        current_input = pattern_output
-                else:
-                    logger.warning(f"Pattern {pattern} generated no output")
-                    all_outputs.append(f"### {pattern}\n\nNo output generated.")
+                        break
 
             except UnicodeEncodeError as e:
                 error_msg = f"### {pattern}\n\n❌ Error: Input contains invalid characters: {str(e)}"
@@ -807,26 +862,56 @@ def execute_patterns(patterns_to_run: List[str], chain_mode: bool = False, initi
                 if chain_mode:
                     break
 
-            except CalledProcessError as e:
-                error_msg = f"### {pattern}\n\n❌ Error executing: {e.stderr.strip()}"
-                logger.error(f"Pattern {pattern} failed: {e.stderr.strip()}")
+                stderr_output = e.stderr.strip() if hasattr(e, 'stderr') and e.stderr else "No error details available"
+                error_msg = f"### {pattern}\n\n❌ Error executing: {stderr_output}"
+                logger.error(f"Pattern {pattern} failed with exit code {e.returncode}: {stderr_output}")
+                
+                # Additional error diagnostics
+                if hasattr(e, 'cmd'):
+                    logger.debug(f"Failed command: {' '.join(e.cmd)}")
+                if hasattr(e, 'output'):
+                    logger.debug(f"Command output: {e.output}")
+                    
                 all_outputs.append(error_msg)
                 if chain_mode:
+                    logger.info("Chain mode enabled - stopping chain execution due to error")
                     break
 
             except Exception as e:
-                error_msg = f"### {pattern}\n\n❌ Failed to execute: {str(e)}"
-                logger.error(f"Pattern {pattern} failed: {str(e)}", exc_info=True)
+                error_type = type(e).__name__
+                error_msg = f"### {pattern}\n\n❌ Failed to execute: {error_type}: {str(e)}"
+                logger.error(f"Pattern {pattern} failed with {error_type}: {str(e)}", exc_info=True)
+                
+                # Provide additional context based on error type
+                if isinstance(e, (IOError, OSError)):
+                    logger.debug("This appears to be a file system or resource access error")
+                elif isinstance(e, TimeoutError):
+                    logger.debug("This appears to be a timeout or connection error")
+                
                 all_outputs.append(error_msg)
                 if chain_mode:
+                    logger.info("Chain mode enabled - stopping chain execution due to error")
+                    break
                     break
 
     except Exception as e:
-        error_msg = f"### Error\n\n❌ Error in pattern execution: {str(e)}"
-        logger.error(error_msg, exc_info=True)
+        error_type = type(e).__name__
+        error_msg = f"### Error\n\n❌ Error in pattern execution: {error_type}: {str(e)}"
+        logger.error(f"Global pattern execution error: {error_type}: {str(e)}", exc_info=True)
+        
+        # Add to outputs for display
+        all_outputs.append(error_msg)
         st.error(error_msg)
 
-    logger.info("Pattern execution completed")
+    # Summary statistics
+    execution_summary = {
+        "total_patterns": len(patterns_to_run),
+        "successful_patterns": len([o for o in all_outputs if "❌" not in o]),
+        "failed_patterns": len([o for o in all_outputs if "❌" in o]),
+        "timestamp": timestamp
+    }
+    logger.info(f"Pattern execution completed: {execution_summary}")
+    
     return all_outputs
 
 def validate_pattern(pattern_name):
@@ -1085,15 +1170,33 @@ def execute_pattern_chain(patterns_sequence: List[str], initial_input: str) -> D
             }
             
             try:
-                cmd = ["fabric", "--pattern", pattern]
-                result = run(cmd, input=current_input, capture_output=True, text=True, check=True)
+                # Setup command with raw flag for pattern execution
+                cmd = ["fabric", "--raw", "--pattern", pattern]
+                
+                # Create environment dictionary with model and vendor variables
+                env = os.environ.copy()
+                current_provider = st.session_state.config.get("vendor")
+                current_model = st.session_state.config.get("model")
+                
+                if current_provider and current_model:
+                    env["FABRIC_VENDOR"] = current_provider
+                    env["FABRIC_MODEL"] = current_model
+                
+                # Execute the command with environment variables set
+                result = run(
+                    cmd, 
+                    input=current_input, 
+                    capture_output=True, 
+                    text=True, 
+                    check=True,
+                    env=env
+                )
                 output = result.stdout.strip()
                 
                 if output:
                     stage_result["output"] = output
                     stage_result["success"] = True
                     current_input = output  # Use this output as input for next pattern
-                    logger.debug(f"Stage {i} completed successfully")
                 else:
                     stage_result["error"] = "Pattern generated no output"
                     logger.warning(f"Pattern {pattern} generated no output")
@@ -1116,7 +1219,7 @@ def execute_pattern_chain(patterns_sequence: List[str], initial_input: str) -> D
             save_output_log(
                 pattern,
                 stage_result["input"],
-                stage_result["output"] or stage_result["error"],
+                stage_result["output"] or stage_result["error"] or "",
                 chain_results["metadata"]["timestamp"]
             )
         
@@ -1163,7 +1266,7 @@ def get_clipboard_content() -> Tuple[bool, str, str]:
     """
     try:
         result = run(
-            ["xclip", "-selection", "clipboard", "-o"], 
+            ["pbpaste"], 
             capture_output=True, 
             text=True,
             check=True
@@ -1176,7 +1279,7 @@ def get_clipboard_content() -> Tuple[bool, str, str]:
         except UnicodeError:
             return False, "", "Clipboard contains invalid Unicode characters"
     except FileNotFoundError:
-        return False, "", "xclip is not installed. Please install it with: sudo apt-get install xclip"
+        return False, "", "pbpaste is not available on this system."
     except CalledProcessError as e:
         return False, "", f"Failed to read clipboard: {e.stderr}"
     except Exception as e:
@@ -1199,13 +1302,13 @@ def set_clipboard_content(content: str) -> Tuple[bool, str]:
             return False, "Content contains invalid Unicode characters"
             
         run(
-            ["xclip", "-selection", "clipboard"],
+            ["pbcopy"],
             input=input_bytes,
             check=True
         )
         return True, ""
     except FileNotFoundError:
-        return False, "xclip is not installed. Please install it with: sudo apt-get install xclip"
+        return False, "pbcopy is not available on this system."
     except CalledProcessError as e:
         return False, f"Failed to copy to clipboard: {e.stderr}"
     except Exception as e:
@@ -1714,11 +1817,11 @@ def main():
                             
                             with col2:
                                 if st.button("📋 Copy Output", key=f"copy_starred_{i}"):
-                                    try:
-                                        run(["xclip", "-selection", "clipboard"], input=starred["output"].encode(), check=True)
+                                    success, error = set_clipboard_content(starred["output"])
+                                    if success:
                                         st.success("Output copied to clipboard!")
-                                    except Exception as e:
-                                        st.error(f"Error copying to clipboard: {e}")
+                                    else:
+                                        st.error(error)
                 
                     if st.button("Clear All Starred"):
                         if st.checkbox("Confirm clearing all starred outputs"):
